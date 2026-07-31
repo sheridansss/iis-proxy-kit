@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PSScriptAnalyzer
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $findings = @('tools', 'tests') | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_ -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
+          }
+          if (@($findings).Count -gt 0) {
+            $findings | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize | Out-String -Width 400 | Write-Host
+            throw "PSScriptAnalyzer found $(@($findings).Count) issue(s)"
+          }
+          'PSScriptAnalyzer: clean'
+
+      - name: Validate JSON profiles
+        run: |
+          Get-ChildItem profiles\*.json | ForEach-Object {
+            $null = Get-Content $_.FullName -Raw | ConvertFrom-Json
+            "valid: $($_.Name)"
+          }
+
+      - name: Python syntax check
+        run: python -m py_compile mock/soap_mock.py
+
+      - name: Mock selftest (no IIS)
+        run: .\tests\Test-Mock.ps1
+
+  integration:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install IIS
+        run: |
+          Install-WindowsFeature -Name Web-Server -IncludeManagementTools | Out-String | Write-Host
+          Import-Module WebAdministration
+          "IIS ready: $((Get-ItemProperty HKLM:\SOFTWARE\Microsoft\InetStp).SetupString)"
+
+      - name: Install URL Rewrite and ARR
+        run: |
+          $rewriteMsi = Join-Path $env:RUNNER_TEMP 'rewrite_amd64.msi'
+          $arrMsi = Join-Path $env:RUNNER_TEMP 'requestRouter_amd64.msi'
+          Invoke-WebRequest 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi' -OutFile $rewriteMsi
+          Invoke-WebRequest 'https://download.microsoft.com/download/E/9/8/E9849D6A-020E-47E4-9FD0-A023E99B54EB/requestRouter_amd64.msi' -OutFile $arrMsi
+          foreach ($msi in @($rewriteMsi, $arrMsi)) {
+            $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
+            if ($p.ExitCode -notin @(0, 3010)) { throw "msiexec $msi failed with exit code $($p.ExitCode)" }
+            "installed: $(Split-Path -Leaf $msi) (exit $($p.ExitCode))"
+          }
+          $gm = & "$env:windir\System32\inetsrv\appcmd.exe" list config -section:system.webServer/globalModules | Out-String
+          if ($gm -notmatch 'RewriteModule') { throw 'URL Rewrite module is not registered in globalModules' }
+          if ($gm -notmatch 'ApplicationRequestRouting') { throw 'ARR module is not registered in globalModules' }
+          'modules registered'
+
+      - name: Apply profile (WhatIf preview)
+        run: .\tools\Apply-ProxyConfig.ps1 -ProfilePath profiles\demo.json -WhatIf
+
+      - name: Apply profile
+        run: .\tools\Apply-ProxyConfig.ps1 -ProfilePath profiles\demo.json
+
+      - name: Apply again (idempotency check)
+        run: |
+          $output = .\tools\Apply-ProxyConfig.ps1 -ProfilePath profiles\demo.json *>&1 | Out-String
+          Write-Host $output
+          if ($output -match 'web\.config: written') { throw 'second apply rewrote web.config - not idempotent' }
+          if ($output -notmatch 'web\.config: no changes') { throw 'second apply did not report "no changes"' }
+          'idempotency OK'
+
+      - name: Smoke test through live proxy
+        run: .\tools\Test-Proxy.ps1 -ProfilePath profiles\demo.json
+
+      - name: Upload generated web.config
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-web-config
+          path: C:\inetpub\proxy-sites\demo-soap-proxy\web.config
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ lint, integration ]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'iis-proxy-kit'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item tools, mock, profiles, README.md -Destination $stage -Recurse
+          Compress-Archive -Path $stage -DestinationPath ('iis-proxy-kit-{0}.zip' -f $env:GITHUB_REF_NAME)
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME ('iis-proxy-kit-{0}.zip' -f $env:GITHUB_REF_NAME) --title ('iis-proxy-kit {0}' -f $env:GITHUB_REF_NAME) --generate-notes

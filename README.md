@@ -1,5 +1,7 @@
 # iis-proxy-kit
 
+[![CI](https://github.com/sheridansss/iis-proxy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/sheridansss/iis-proxy-kit/actions/workflows/ci.yml)
+
 Типовая настройка reverse-proxy на IIS (ARR + URL Rewrite) для SOAP/XML-сервисов
 из одного JSON-профиля вместо ручного кликанья по пяти страницам IIS Manager.
 
@@ -15,6 +17,7 @@ tools/Apply-ProxyConfig.ps1   применяет профиль (создаёт/
 tools/Test-Proxy.ps1          смоук-тест через прокси (mock поднимает сам)
 tools/Remove-ProxyConfig.ps1  удаляет сайт/пул (серверные настройки не трогает)
 mock/soap_mock.py             mock SOAP-бэкенд (python, stdlib)
+tests/Test-Mock.ps1           селф-тест mock-а (без IIS и админ-прав)
 ```
 
 ## Требования
@@ -110,3 +113,18 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
   (маркер в комментарии), иначе нужен `-Force`.
 - Чужие биндинги сайта и чужие серверные переменные не удаляются — только warning.
 - Параметры `null`/отсутствующие в профиле не трогаются.
+
+## CI/CD (GitHub Actions)
+
+`.github/workflows/ci.yml`, три джобы:
+
+- **lint** — PSScriptAnalyzer (настройки в `PSScriptAnalyzerSettings.psd1`),
+  валидация JSON-профилей, `py_compile` и селф-тест mock-а без IIS.
+- **integration** — на чистом `windows-latest` ставится настоящий IIS +
+  URL Rewrite + ARR, профиль применяется трижды (`-WhatIf`, боевой прогон,
+  повторный прогон с проверкой идемпотентности), затем полный смоук-тест через
+  живой прокси. Сгенерированный web.config выкладывается артефактом сборки.
+- **release** — на тег `v*`: zip из `tools/`, `mock/`, `profiles/`, README
+  и GitHub Release с автогенерированными заметками.
+
+Выпустить релиз: `git tag v0.1.0; git push origin v0.1.0`.
