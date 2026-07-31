@@ -1,0 +1,53 @@
+{
+  "_comment": "Демо-профиль: локальный IIS проксирует http://localhost:8080 -> mock SOAP на http://localhost:9090/soap",
+
+  "siteName": "demo-soap-proxy",
+  "appPoolName": "",
+  "physicalPath": "",
+
+  "binding": {
+    "protocol": "http",
+    "port": 8080,
+    "hostName": ""
+  },
+
+  "backend": {
+    "url": "http://localhost:9090/soap",
+    "stripAcceptEncoding": true,
+    "forwardHeaders": true
+  },
+
+  "responseRewrite": {
+    "enabled": true,
+    "contentTypes": [ "text/xml", "application/xml", "application/soap+xml" ],
+    "map": [
+      { "from": "http://localhost:9090/soap", "to": "http://localhost:8080" }
+    ],
+    "rewriteLocationHeader": true
+  },
+
+  "limits": {
+    "maxRequestBodyMB": 200
+  },
+
+  "caching": {
+    "disableIisCache": true
+  },
+
+  "compression": {
+    "disableDynamic": true,
+    "disableStatic": false
+  },
+
+  "serverProxy": {
+    "_comment": "ВНИМАНИЕ: секция system.webServer/proxy ГЛОБАЛЬНА для ARR на всём сервере",
+    "timeoutSeconds": 300,
+    "preserveHostHeader": false,
+    "reverseRewriteHostInResponseHeaders": false,
+    "responseBufferLimitKB": null
+  },
+
+  "appPool": {
+    "idleTimeoutMinutes": 0
+  }
+}
