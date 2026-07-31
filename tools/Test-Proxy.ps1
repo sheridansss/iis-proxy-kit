@@ -97,17 +97,27 @@ if (-not $SkipMock) {
     Write-Host ("Mock backend started (pid {0}), logs: {1}" -f $mockProc.Id, $mockOut)
 }
 
-$healthUrl = "$advertise/health"
+# 127.0.0.1 rather than localhost: no IPv6/DNS ambiguity on CI runners.
+$healthUrl = '{0}://127.0.0.1:{1}/health' -f $backendUri.Scheme, $backendUri.Port
 $ready = $false
-for ($i = 0; $i -lt 20; $i++) {
+for ($i = 0; $i -lt 30; $i++) {
     try {
         $r = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 2
         if ($r.StatusCode -eq 200) { $ready = $true; break }
-    } catch { Start-Sleep -Milliseconds 500 }
+    } catch { Start-Sleep -Seconds 1 }
 }
 if (-not $ready) {
-    if ($mockProc) { Stop-Process -Id $mockProc.Id -Force -ErrorAction SilentlyContinue }
-    throw "Backend did not answer on $healthUrl. Mock stderr: $mockErr"
+    $pythonCmd = Get-Command $PythonExe -ErrorAction SilentlyContinue
+    Write-Host ("python resolved to: {0}" -f $(if ($pythonCmd) { $pythonCmd.Source } else { 'NOT FOUND' }))
+    if ($mockProc) {
+        Write-Host ("mock process exited: {0}; exit code: {1}" -f $mockProc.HasExited, $(if ($mockProc.HasExited) { $mockProc.ExitCode } else { 'n/a' }))
+        Write-Host '--- mock stdout ---'
+        try { Get-Content $mockOut -ErrorAction Stop | Write-Host } catch { Write-Host "stdout read failed: $($_.Exception.Message)" }
+        Write-Host '--- mock stderr ---'
+        try { Get-Content $mockErr -ErrorAction Stop | Write-Host } catch { Write-Host "stderr read failed: $($_.Exception.Message)" }
+        Stop-Process -Id $mockProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    throw "Backend did not answer on $healthUrl"
 }
 
 # --- test harness ------------------------------------------------------------

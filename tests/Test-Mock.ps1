@@ -15,12 +15,13 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $mockPath = (Resolve-Path (Join-Path $PSScriptRoot '..\mock\soap_mock.py')).Path
-$base = "http://localhost:$Port"
+# 127.0.0.1 rather than localhost: no IPv6/DNS ambiguity on CI runners.
+$base = "http://127.0.0.1:$Port"
 $outLog = Join-Path $env:TEMP 'mock_selftest.out.log'
 $errLog = Join-Path $env:TEMP 'mock_selftest.err.log'
 
 $mock = Start-Process -FilePath $PythonExe `
-    -ArgumentList @('-u', ('"{0}"' -f $mockPath), '--port', $Port) `
+    -ArgumentList @('-u', ('"{0}"' -f $mockPath), '--port', $Port, '--advertise', $base) `
     -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 
@@ -44,12 +45,19 @@ function Assert-That {
 
 try {
     $ready = $false
-    for ($i = 0; $i -lt 20; $i++) {
+    for ($i = 0; $i -lt 30; $i++) {
         try { $null = Invoke-WebRequest "$base/health" -UseBasicParsing -TimeoutSec 2; $ready = $true; break }
-        catch { Start-Sleep -Milliseconds 500 }
+        catch { Start-Sleep -Seconds 1 }
     }
     if (-not $ready) {
-        Get-Content $errLog -ErrorAction SilentlyContinue | Write-Host
+        $pythonCmd = Get-Command $PythonExe -ErrorAction SilentlyContinue
+        Write-Host ("python resolved to: {0}" -f $(if ($pythonCmd) { $pythonCmd.Source } else { 'NOT FOUND' }))
+        try { Write-Host ("python version: " + (& $PythonExe --version)) } catch { Write-Host "python --version failed: $($_.Exception.Message)" }
+        Write-Host ("mock process exited: {0}; exit code: {1}" -f $mock.HasExited, $(if ($mock.HasExited) { $mock.ExitCode } else { 'n/a' }))
+        Write-Host '--- mock stdout ---'
+        try { Get-Content $outLog -ErrorAction Stop | Write-Host } catch { Write-Host "stdout read failed: $($_.Exception.Message)" }
+        Write-Host '--- mock stderr ---'
+        try { Get-Content $errLog -ErrorAction Stop | Write-Host } catch { Write-Host "stderr read failed: $($_.Exception.Message)" }
         throw "mock did not start on $base"
     }
 
