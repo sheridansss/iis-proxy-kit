@@ -14,6 +14,11 @@
       - large request bodies pass (40 MB > default 30 MB IIS limit)
       - slow backend responses are not killed by the proxy timeout
       - X-Forwarded-* headers reach the backend
+      - when the profile hides the service: Basic auth (401 + WWW-Authenticate
+        challenge, wrong credentials rejected, credentials not forwarded to the
+        backend), denyPaths answer 404, https binding serves requests
+        (self-signed certificates are accepted for the test), http->https
+        redirect is 307
 
     Does not require administrator rights.
 
@@ -82,6 +87,49 @@ if ($null -ne $setCookie) {
 $farm = Get-ConfValue $backend 'farm' $null
 $farmTimeout = $null
 if ($null -ne $farm) { $farmTimeout = Get-ConfValue $farm 'timeoutSeconds' $null }
+
+$securityCfg = Get-ConfValue $prof 'security' $null
+$basicAuth = Get-ConfValue $securityCfg 'basicAuth' $null
+$authHeader = @{}
+if ($null -ne $basicAuth) {
+    $authUser = [string](Get-ConfValue $basicAuth 'user' '')
+    $authPass = [string](Get-ConfValue $basicAuth 'password' '')
+    $authHeader['Authorization'] = 'Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($authUser + ':' + $authPass))
+}
+$denyPaths = @(Get-ConfValue $securityCfg 'denyPaths' @())
+
+$httpsCfg = Get-ConfValue $prof 'https' $null
+$httpPort = $port
+$redirectHttp = $false
+$origCertCallback = $null
+$certCallbackSet = $false
+if ($null -ne $httpsCfg) {
+    $httpsPort = [int](Get-ConfValue $httpsCfg 'port' 443)
+    $redirectHttp = [bool](Get-ConfValue $httpsCfg 'redirectHttp' $false)
+    # Run every check over https: with redirectHttp the http binding only
+    # answers 307, and the rewrite map usually points at the https base anyway.
+    $proxyBase = 'https://localhost:{0}' -f $httpsPort
+    [System.Net.ServicePointManager]::SecurityProtocol = `
+        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    # Demo profiles use a self-signed certificate - accept any cert for the
+    # duration of the test run (restored in the finally block below).
+    # A compiled delegate, not a scriptblock: PowerShell scriptblocks cannot run
+    # on the TLS handshake thread, which makes the first https request fail with
+    # "the underlying connection was closed".
+    if (-not ([System.Management.Automation.PSTypeName]'ProxyKitTrustAllCerts').Type) {
+        Add-Type -TypeDefinition @'
+using System.Net;
+public static class ProxyKitTrustAllCerts {
+    public static void Enable() {
+        ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+    }
+}
+'@
+    }
+    $origCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    [ProxyKitTrustAllCerts]::Enable()
+    $certCallbackSet = $true
+}
 
 Write-Host ''
 Write-Host ("Proxy   : {0}" -f $proxyBase)
@@ -153,6 +201,33 @@ function Assert-That {
     if (-not $Condition) { throw $Message }
 }
 
+# Adds the profile's Basic auth credentials to per-check extra headers.
+function Merge-RequestHeader {
+    param([hashtable]$Extra)
+    $h = @{}
+    foreach ($k in $authHeader.Keys) { $h[$k] = $authHeader[$k] }
+    if ($null -ne $Extra) { foreach ($k in $Extra.Keys) { $h[$k] = $Extra[$k] } }
+    return $h
+}
+
+# GET that treats 4xx/5xx as a result, not an exception.
+function Get-HttpStatus {
+    param([string]$Uri, [hashtable]$Headers = @{})
+    try {
+        $r = Invoke-WebRequest -Uri $Uri -Headers $Headers -UseBasicParsing -TimeoutSec 30
+        return @{ Status = [int]$r.StatusCode; Headers = $r.Headers }
+    } catch {
+        $resp = $null
+        if ($_.Exception -is [System.Net.WebException]) { $resp = $_.Exception.Response }
+        if ($null -eq $resp) { throw }
+        $status = [int]$resp.StatusCode
+        $headers = @{}
+        foreach ($k in $resp.Headers.AllKeys) { $headers[$k] = $resp.Headers[$k] }
+        $resp.Close()
+        return @{ Status = $status; Headers = $headers }
+    }
+}
+
 # --- tests -------------------------------------------------------------------
 
 try {
@@ -163,7 +238,7 @@ try {
     }
 
     Invoke-Check 'WSDL through proxy: URLs rewritten' {
-        $r = Invoke-WebRequest -Uri "$proxyBase/?wsdl" -UseBasicParsing -TimeoutSec 30
+        $r = Invoke-WebRequest -Uri "$proxyBase/?wsdl" -Headers $authHeader -UseBasicParsing -TimeoutSec 30
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode)"
         Assert-That ($r.Content -match [regex]::Escape($mapTo)) "response does not contain '$mapTo'"
         Assert-That ($r.Content -notmatch [regex]::Escape($mapFrom)) "backend URL '$mapFrom' leaked into the response"
@@ -174,7 +249,7 @@ try {
         $envelope = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Echo xmlns="urn:mock-soap">ping</Echo></soap:Body></soap:Envelope>'
         $r = Invoke-WebRequest -Uri "$proxyBase/" -Method Post -Body $envelope `
             -ContentType 'text/xml; charset=utf-8' `
-            -Headers @{ SOAPAction = '"urn:mock-soap/Echo"' } -UseBasicParsing -TimeoutSec 30
+            -Headers (Merge-RequestHeader @{ SOAPAction = '"urn:mock-soap/Echo"' }) -UseBasicParsing -TimeoutSec 30
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode)"
         Assert-That ($r.Content -match [regex]::Escape("$mapTo/files/report.pdf")) 'documentUrl in SOAP body was not rewritten'
         Assert-That ($r.Content -match '<receivedBytes>\d+</receivedBytes>') 'backend did not report received bytes'
@@ -182,7 +257,7 @@ try {
     }
 
     Invoke-Check 'client with Accept-Encoding: gzip (500.52 guard)' {
-        $r = Invoke-WebRequest -Uri "$proxyBase/?wsdl" -Headers @{ 'Accept-Encoding' = 'gzip' } -UseBasicParsing -TimeoutSec 30
+        $r = Invoke-WebRequest -Uri "$proxyBase/?wsdl" -Headers (Merge-RequestHeader @{ 'Accept-Encoding' = 'gzip' }) -UseBasicParsing -TimeoutSec 30
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode) - if 500.52, Accept-Encoding strip is not working"
         Assert-That ($r.Content -match [regex]::Escape($mapTo)) 'response was not rewritten'
         'Accept-Encoding stripped before backend, outbound rules applied'
@@ -194,6 +269,7 @@ try {
         $req = [System.Net.WebRequest]::Create("$proxyBase/redirect")
         $req.AllowAutoRedirect = $false
         $req.Timeout = 30000
+        if ($authHeader.Count -gt 0) { $req.Headers.Add('Authorization', $authHeader['Authorization']) }
         $resp = $req.GetResponse()
         try { $location = "$($resp.Headers['Location'])" } finally { $resp.Close() }
         Assert-That ($location.StartsWith($mapTo)) "Location is '$location', expected it to start with '$mapTo'"
@@ -201,7 +277,7 @@ try {
     }
 
     Invoke-Check "large response ($LargeResponseMB MB) passes and is rewritten" {
-        $r = Invoke-WebRequest -Uri "$proxyBase/large?mb=$LargeResponseMB" -UseBasicParsing -TimeoutSec 180
+        $r = Invoke-WebRequest -Uri "$proxyBase/large?mb=$LargeResponseMB" -Headers $authHeader -UseBasicParsing -TimeoutSec 180
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode)"
         $mb = [math]::Round($r.RawContentLength / 1MB, 1)
         Assert-That ($r.RawContentLength -ge ($LargeResponseMB * 1MB * 0.9)) "got only $mb MB"
@@ -212,32 +288,80 @@ try {
     Invoke-Check "large request body ($UploadMB MB > default 30 MB limit)" {
         $bytes = New-Object byte[] ($UploadMB * 1MB)
         $r = Invoke-WebRequest -Uri "$proxyBase/upload" -Method Post -Body $bytes `
-            -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec 300
+            -ContentType 'application/octet-stream' -Headers $authHeader -UseBasicParsing -TimeoutSec 300
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode) - if 404.13, maxAllowedContentLength was not applied"
         Assert-That ($r.Content -match "<receivedBytes>$($bytes.Length)</receivedBytes>") "backend received wrong byte count: $($r.Content)"
         "$UploadMB MB accepted and fully delivered to backend"
     }
 
     Invoke-Check "slow backend response ($SlowSeconds s) survives" {
-        $r = Invoke-WebRequest -Uri "$proxyBase/slow?seconds=$SlowSeconds" -UseBasicParsing -TimeoutSec ($SlowSeconds + 120)
+        $r = Invoke-WebRequest -Uri "$proxyBase/slow?seconds=$SlowSeconds" -Headers $authHeader -UseBasicParsing -TimeoutSec ($SlowSeconds + 120)
         Assert-That ($r.StatusCode -eq 200) "status $($r.StatusCode) - proxy timeout killed the request?"
         Assert-That ($r.Content -match 'sleptSeconds') 'unexpected body'
         "backend slept $SlowSeconds s, proxy waited"
     }
 
     Invoke-Check 'X-Forwarded-* headers reach the backend' {
-        $r = Invoke-WebRequest -Uri "$proxyBase/headers" -UseBasicParsing -TimeoutSec 30
+        $r = Invoke-WebRequest -Uri "$proxyBase/headers" -Headers $authHeader -UseBasicParsing -TimeoutSec 30
         Assert-That ($r.Content -imatch 'X-Forwarded-For') 'X-Forwarded-For not seen by backend (added by ARR automatically)'
         if ($forwardHeaders) {
             Assert-That ($r.Content -imatch 'X-Forwarded-Host') 'X-Forwarded-Host not seen by backend'
             Assert-That ($r.Content -imatch 'X-Forwarded-Proto') 'X-Forwarded-Proto not seen by backend'
         }
+        if ($authHeader.Count -gt 0 -and -not [bool](Get-ConfValue $basicAuth 'forwardAuthorization' $false)) {
+            # The mock echoes request headers back - the proxy's credentials
+            # must have been stripped before the request reached it.
+            Assert-That ($r.Content -notmatch [regex]::Escape($authHeader['Authorization'])) 'proxy credentials leaked to the backend (Authorization was not stripped)'
+        }
         'forwarded headers present'
+    }
+
+    if ($authHeader.Count -gt 0) {
+        Invoke-Check 'basic auth: no credentials -> 401 with WWW-Authenticate challenge' {
+            $res = Get-HttpStatus -Uri "$proxyBase/?wsdl"
+            Assert-That ($res.Status -eq 401) "expected 401, got HTTP $($res.Status)"
+            $challenge = "$($res.Headers['WWW-Authenticate'])"
+            Assert-That ($challenge -match '^Basic realm=') "WWW-Authenticate challenge missing or malformed: '$challenge'"
+            "401, challenge: $challenge"
+        }
+
+        Invoke-Check 'basic auth: wrong credentials -> 401' {
+            $bad = @{ Authorization = ('Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('wrong:credentials'))) }
+            $res = Get-HttpStatus -Uri "$proxyBase/?wsdl" -Headers $bad
+            Assert-That ($res.Status -eq 401) "expected 401, got HTTP $($res.Status)"
+            'wrong credentials rejected'
+        }
+    }
+
+    foreach ($denyEntry in $denyPaths) {
+        $denyText = [string]$denyEntry
+        Invoke-Check "denyPaths: '$denyText' answers 404" {
+            $url = $proxyBase + $(if ($denyText.StartsWith('?')) { '/' + $denyText } else { $denyText })
+            $res = Get-HttpStatus -Uri $url -Headers $authHeader
+            Assert-That ($res.Status -eq 404) "expected 404, got HTTP $($res.Status)"
+            "$url -> 404"
+        }
+    }
+
+    if ($redirectHttp) {
+        Invoke-Check 'http -> https redirect (307 keeps the method)' {
+            $req = [System.Net.WebRequest]::Create(('http://localhost:{0}/?wsdl' -f $httpPort))
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 30000
+            $resp = $req.GetResponse()
+            try {
+                $status = [int]$resp.StatusCode
+                $location = "$($resp.Headers['Location'])"
+            } finally { $resp.Close() }
+            Assert-That ($status -eq 307) "expected 307, got HTTP $status"
+            Assert-That ($location.StartsWith('https://')) "Location does not point to https: '$location'"
+            "Location: $location"
+        }
     }
 
     if ($cookieFrom) {
         Invoke-Check 'Set-Cookie: Domain attribute rewritten/stripped' {
-            $r = Invoke-WebRequest -Uri "$proxyBase/cookie" -UseBasicParsing -TimeoutSec 30
+            $r = Invoke-WebRequest -Uri "$proxyBase/cookie" -Headers $authHeader -UseBasicParsing -TimeoutSec 30
             $setCookieHeader = "$($r.Headers['Set-Cookie'])"
             Assert-That ($setCookieHeader -match 'mocksession=') "no Set-Cookie in response (got: '$setCookieHeader')"
             Assert-That ($setCookieHeader -inotmatch ('domain=' + [regex]::Escape($cookieFrom))) "backend cookie domain '$cookieFrom' leaked through: $setCookieHeader"
@@ -253,7 +377,7 @@ try {
             $seconds = [int]$farmTimeout + 4
             $status = 0
             try {
-                $r = Invoke-WebRequest -Uri "$proxyBase/slow?seconds=$seconds" -UseBasicParsing -TimeoutSec ($seconds + 120)
+                $r = Invoke-WebRequest -Uri "$proxyBase/slow?seconds=$seconds" -Headers $authHeader -UseBasicParsing -TimeoutSec ($seconds + 120)
                 $status = [int]$r.StatusCode
             } catch {
                 $resp = $null
@@ -267,6 +391,9 @@ try {
     }
 }
 finally {
+    if ($certCallbackSet) {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $origCertCallback
+    }
     if ($mockProc -and -not $KeepMock) {
         Stop-Process -Id $mockProc.Id -Force -ErrorAction SilentlyContinue
         Write-Host "`nMock backend stopped."

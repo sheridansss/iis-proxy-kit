@@ -8,4 +8,5 @@ __pycache__/
 profiles/*.json
 !profiles/demo.json
 !profiles/demo-farm.json
+!profiles/demo-secure.json
 !profiles/*.example.json

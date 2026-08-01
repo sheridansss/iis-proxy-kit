@@ -55,7 +55,7 @@ jobs:
 
       - name: Install IIS
         run: |
-          Install-WindowsFeature -Name Web-Server, Web-WebSockets -IncludeManagementTools | Out-String | Write-Host
+          Install-WindowsFeature -Name Web-Server, Web-WebSockets, Web-IP-Security -IncludeManagementTools | Out-String | Write-Host
           Import-Module WebAdministration
           "IIS ready: $((Get-ItemProperty HKLM:\SOFTWARE\Microsoft\InetStp).SetupString)"
 
@@ -98,12 +98,20 @@ jobs:
       - name: Smoke test farm profile
         run: .\tools\Test-Proxy.ps1 -ProfilePath profiles\demo-farm.json
 
+      - name: Apply secure profile (basic auth + denyPaths + allowIPs + https)
+        run: .\tools\Apply-ProxyConfig.ps1 -ProfilePath profiles\demo-secure.json
+
+      - name: Smoke test secure profile
+        run: .\tools\Test-Proxy.ps1 -ProfilePath profiles\demo-secure.json
+
       - name: Upload generated web.config
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: generated-web-config
-          path: C:\inetpub\proxy-sites\demo-soap-proxy\web.config
+          path: |
+            C:\inetpub\proxy-sites\demo-soap-proxy\web.config
+            C:\inetpub\proxy-sites\demo-soap-proxy-secure\web.config
           if-no-files-found: ignore
 
   release:

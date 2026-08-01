@@ -17,6 +17,10 @@
         - site + binding
         - generated web.config: inbound proxy rule, outbound URL rewrites (body + Location),
           request size limits, output caching off, compression, httpErrors PassThrough
+        - optional hiding/access control ('security' + 'https' profile sections):
+          Basic auth via URL Rewrite (no Windows accounts), denied paths
+          (404 for WSDL/OpenAPI probes), IP allow-list (ipSecurity via appcmd),
+          https binding with a certificate (thumbprint / subject / self-signed)
 
 .PARAMETER ProfilePath
     Path to the JSON profile (see profiles\demo.json).
@@ -179,6 +183,92 @@ function Read-ProxyProfile {
         if ($timeoutSeconds -lt 1 -or $timeoutSeconds -gt 86400) { $problems.Add("serverProxy.timeoutSeconds: must be 1..86400") }
     }
 
+    $security = Get-ConfValue $json 'security' $null
+
+    $basicAuth = Get-ConfValue $security 'basicAuth' $null
+    $authUser = ''
+    $authPassword = ''
+    $authRealm = ''
+    $authForward = $false
+    if ($null -ne $basicAuth) {
+        $authUser = [string](Get-ConfValue $basicAuth 'user' '')
+        $authPassword = [string](Get-ConfValue $basicAuth 'password' '')
+        $authRealm = [string](Get-ConfValue $basicAuth 'realm' $siteName)
+        $authForward = [bool](Get-ConfValue $basicAuth 'forwardAuthorization' $false)
+        if (-not $authUser -or -not $authPassword) { $problems.Add("security.basicAuth: 'user' and 'password' are required") }
+        if ($authUser -match ':') { $problems.Add("security.basicAuth.user: must not contain ':' (it separates user and password in the Basic scheme)") }
+        if ($authRealm -match '"') { $problems.Add("security.basicAuth.realm: must not contain double quotes") }
+    }
+
+    $denyPaths = @()
+    foreach ($entry in @(Get-ConfValue $security 'denyPaths' @())) {
+        $text = [string]$entry
+        if ($text -match '^\?.+' -or $text -match '^/.+') { $denyPaths += ,$text }
+        else { $problems.Add("security.denyPaths: '$text' must start with '?' (query parameter) or '/' (path prefix)") }
+    }
+
+    # allowIPs entries become ipSecurity <add ipAddress=... subnetMask=.../>.
+    # IPv4 or IPv4/prefix; single IPv6 addresses are allowed too (dual-stack
+    # localhost: connections to 'localhost' often arrive as ::1, not 127.0.0.1).
+    $allowIPs = @()
+    foreach ($entry in @(Get-ConfValue $security 'allowIPs' @())) {
+        $text = ([string]$entry).Trim()
+        $ipPart = $text
+        $prefix = -1
+        if ($text -match '^(.+)/(\d{1,2})$') { $ipPart = $Matches[1]; $prefix = [int]$Matches[2] }
+        $parsedIp = $null
+        if (-not [System.Net.IPAddress]::TryParse($ipPart, [ref]$parsedIp)) {
+            $problems.Add("security.allowIPs: '$text' is not a valid IP address or IPv4/prefix")
+            continue
+        }
+        if ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            if ($prefix -ne -1) { $problems.Add("security.allowIPs: '$text' - IPv6 subnets are not supported, list single IPv6 addresses") }
+            else { $allowIPs += ,@{ Address = $parsedIp.ToString(); Mask = '' } }
+            continue
+        }
+        if ($prefix -eq -1 -or $prefix -eq 32) {
+            $allowIPs += ,@{ Address = $parsedIp.ToString(); Mask = '' }
+        } elseif ($prefix -lt 1 -or $prefix -gt 32) {
+            $problems.Add("security.allowIPs: '$text' - prefix must be 1..32")
+        } else {
+            $maskValue = [uint32](([uint64]0xFFFFFFFF -shl (32 - $prefix)) -band [uint64]0xFFFFFFFF)
+            $maskBytes = [BitConverter]::GetBytes($maskValue)
+            [Array]::Reverse($maskBytes)
+            $ipBytes = $parsedIp.GetAddressBytes()
+            for ($i = 0; $i -lt 4; $i++) { $ipBytes[$i] = $ipBytes[$i] -band $maskBytes[$i] }
+            $allowIPs += ,@{
+                Address = (New-Object System.Net.IPAddress -ArgumentList (,$ipBytes)).ToString()
+                Mask    = (New-Object System.Net.IPAddress -ArgumentList (,$maskBytes)).ToString()
+            }
+        }
+    }
+
+    $https = Get-ConfValue $json 'https' $null
+    $httpsPort = 0
+    $certThumbprint = ''
+    $certSubject = ''
+    $certSelfSigned = $false
+    $certDnsName = ''
+    $redirectHttp = $false
+    if ($null -ne $https) {
+        if ($protocol -eq 'https') { $problems.Add("https: keep binding.protocol = 'http' for the main binding; the 'https' section adds the https binding itself") }
+        $httpsPort = [int](Get-ConfValue $https 'port' 443)
+        if ($httpsPort -lt 1 -or $httpsPort -gt 65535) { $problems.Add("https.port: must be 1..65535") }
+        if ($httpsPort -eq $port) { $problems.Add("https.port: must differ from binding.port") }
+        $certThumbprint = ([string](Get-ConfValue $https 'certThumbprint' '')) -replace '\s', ''
+        $certSubject = [string](Get-ConfValue $https 'certSubject' '')
+        $certSelfSigned = [bool](Get-ConfValue $https 'selfSigned' $false)
+        $selectors = 0
+        if ($certThumbprint) { $selectors++ }
+        if ($certSubject) { $selectors++ }
+        if ($certSelfSigned) { $selectors++ }
+        if ($selectors -ne 1) { $problems.Add("https: exactly one of certThumbprint / certSubject / selfSigned:true is required") }
+        if ($certThumbprint -and $certThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { $problems.Add("https.certThumbprint: must be 40 hex characters") }
+        $certDnsName = [string](Get-ConfValue $https 'dnsName' '')
+        if (-not $certDnsName) { $certDnsName = if ($hostName) { $hostName } else { 'localhost' } }
+        $redirectHttp = [bool](Get-ConfValue $https 'redirectHttp' $false)
+    }
+
     $physicalPath = [string](Get-ConfValue $json 'physicalPath' '')
     if (-not $physicalPath -and $siteName) {
         $physicalPath = Join-Path (Join-Path $env:SystemDrive 'inetpub\proxy-sites') $siteName
@@ -234,6 +324,20 @@ function Read-ProxyProfile {
         ReverseRewriteHost   = Get-ConfValue $serverProxy 'reverseRewriteHostInResponseHeaders' $null
         ResponseBufferLimitKB = Get-ConfValue $serverProxy 'responseBufferLimitKB' $null
         IdleTimeoutMinutes   = $idleTimeoutMinutes
+        HasBasicAuth         = ($null -ne $basicAuth)
+        AuthUser             = $authUser
+        AuthPassword         = $authPassword
+        AuthRealm            = $authRealm
+        AuthForward          = $authForward
+        DenyPaths            = $denyPaths
+        AllowIPs             = $allowIPs
+        HasHttps             = ($null -ne $https)
+        HttpsPort            = $httpsPort
+        CertThumbprint       = $certThumbprint
+        CertSubject          = $certSubject
+        CertSelfSigned       = $certSelfSigned
+        CertDnsName          = $certDnsName
+        RedirectHttp         = $redirectHttp
     }
 }
 
@@ -258,13 +362,87 @@ function ConvertTo-ProxyWebConfigXml {
     $rules = $rewrite.AppendChild($doc.CreateElement('rules'))
     $null = $rules.AppendChild($doc.CreateElement('clear'))
 
+    # Rules run in document order: redirect-to-https and basic auth gate first,
+    # then denied paths, and only then the actual proxy rule.
+    if ($Cfg.HasHttps -and $Cfg.RedirectHttp) {
+        $rule = $rules.AppendChild($doc.CreateElement('rule'))
+        $rule.SetAttribute('name', 'proxy-redirect-to-https')
+        $rule.SetAttribute('stopProcessing', 'true')
+        $match = $rule.AppendChild($doc.CreateElement('match'))
+        $match.SetAttribute('url', '(.*)')
+        $conditions = $rule.AppendChild($doc.CreateElement('conditions'))
+        $add = $conditions.AppendChild($doc.CreateElement('add'))
+        $add.SetAttribute('input', '{HTTPS}')
+        $add.SetAttribute('pattern', '^OFF$')
+        $action = $rule.AppendChild($doc.CreateElement('action'))
+        $action.SetAttribute('type', 'Redirect')
+        $portSuffix = ''
+        if ($Cfg.HttpsPort -ne 443) { $portSuffix = ':' + $Cfg.HttpsPort }
+        # 307 keeps the method and body - a 301/302 would turn SOAP POSTs into GETs.
+        $action.SetAttribute('url', ('https://{{SERVER_NAME}}{0}/{{R:1}}' -f $portSuffix))
+        $action.SetAttribute('redirectType', 'Temporary')
+        $action.SetAttribute('appendQueryString', 'true')
+    }
+
+    if ($Cfg.HasBasicAuth) {
+        # Basic auth without Windows accounts: compare the Authorization header
+        # with the expected 'Basic base64(user:pass)' value. IIS's built-in
+        # Basic Authentication module only validates Windows/AD accounts.
+        $expectedAuth = 'Basic ' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Cfg.AuthUser + ':' + $Cfg.AuthPassword))
+        $rule = $rules.AppendChild($doc.CreateElement('rule'))
+        $rule.SetAttribute('name', 'proxy-basic-auth')
+        $rule.SetAttribute('stopProcessing', 'true')
+        $match = $rule.AppendChild($doc.CreateElement('match'))
+        $match.SetAttribute('url', '(.*)')
+        $conditions = $rule.AppendChild($doc.CreateElement('conditions'))
+        $add = $conditions.AppendChild($doc.CreateElement('add'))
+        $add.SetAttribute('input', '{HTTP_AUTHORIZATION}')
+        $add.SetAttribute('pattern', ('^' + [regex]::Escape($expectedAuth) + '$'))
+        # base64 is case-sensitive; the default ignoreCase would accept
+        # case-variants that decode to different credentials.
+        $add.SetAttribute('ignoreCase', 'false')
+        $add.SetAttribute('negate', 'true')
+        $action = $rule.AppendChild($doc.CreateElement('action'))
+        $action.SetAttribute('type', 'CustomResponse')
+        $action.SetAttribute('statusCode', '401')
+        $action.SetAttribute('statusReason', 'Unauthorized')
+        $action.SetAttribute('statusDescription', 'Authentication required')
+    }
+
+    $denyIndex = 0
+    foreach ($deny in $Cfg.DenyPaths) {
+        $denyIndex++
+        $rule = $rules.AppendChild($doc.CreateElement('rule'))
+        $rule.SetAttribute('name', "proxy-deny-$denyIndex")
+        $rule.SetAttribute('stopProcessing', 'true')
+        $match = $rule.AppendChild($doc.CreateElement('match'))
+        if ($deny.StartsWith('?')) {
+            # '?name' blocks any request carrying that query parameter.
+            $match.SetAttribute('url', '(.*)')
+            $conditions = $rule.AppendChild($doc.CreateElement('conditions'))
+            $add = $conditions.AppendChild($doc.CreateElement('add'))
+            $add.SetAttribute('input', '{QUERY_STRING}')
+            $add.SetAttribute('pattern', ('(^|&)' + [regex]::Escape($deny.Substring(1)) + '(=|&|$)'))
+        } else {
+            # '/prefix' blocks the path prefix ('match url' sees no leading slash).
+            $match.SetAttribute('url', ('^' + [regex]::Escape($deny.Substring(1))))
+        }
+        # 404, not 403: do not reveal that the path exists but is blocked.
+        $action = $rule.AppendChild($doc.CreateElement('action'))
+        $action.SetAttribute('type', 'CustomResponse')
+        $action.SetAttribute('statusCode', '404')
+        $action.SetAttribute('statusReason', 'Not Found')
+        $action.SetAttribute('statusDescription', 'The requested resource is not available')
+    }
+
     $rule = $rules.AppendChild($doc.CreateElement('rule'))
     $rule.SetAttribute('name', 'proxy-to-backend')
     $rule.SetAttribute('stopProcessing', 'true')
     $match = $rule.AppendChild($doc.CreateElement('match'))
     $match.SetAttribute('url', '(.*)')
 
-    if ($Cfg.StripAcceptEncoding -or $Cfg.ForwardHeaders) {
+    $stripAuth = ($Cfg.HasBasicAuth -and -not $Cfg.AuthForward)
+    if ($Cfg.StripAcceptEncoding -or $Cfg.ForwardHeaders -or $stripAuth) {
         $serverVars = $rule.AppendChild($doc.CreateElement('serverVariables'))
         if ($Cfg.StripAcceptEncoding) {
             # Empty Accept-Encoding towards the backend: outbound rules cannot
@@ -273,10 +451,21 @@ function ConvertTo-ProxyWebConfigXml {
             $set.SetAttribute('name', 'HTTP_ACCEPT_ENCODING')
             $set.SetAttribute('value', '')
         }
+        if ($stripAuth) {
+            # The proxy's own credentials must not leak to the backend.
+            $set = $serverVars.AppendChild($doc.CreateElement('set'))
+            $set.SetAttribute('name', 'HTTP_AUTHORIZATION')
+            $set.SetAttribute('value', '')
+        }
         if ($Cfg.ForwardHeaders) {
             $set = $serverVars.AppendChild($doc.CreateElement('set'))
             $set.SetAttribute('name', 'HTTP_X_FORWARDED_PROTO')
-            $set.SetAttribute('value', $Cfg.Protocol)
+            if ($Cfg.HasHttps) {
+                # Site answers on both schemes - map {HTTPS} on/off per request.
+                $set.SetAttribute('value', '{proxy-proto:{HTTPS}}')
+            } else {
+                $set.SetAttribute('value', $Cfg.Protocol)
+            }
             $set = $serverVars.AppendChild($doc.CreateElement('set'))
             $set.SetAttribute('name', 'HTTP_X_FORWARDED_HOST')
             $set.SetAttribute('value', '{HTTP_HOST}')
@@ -294,7 +483,7 @@ function ConvertTo-ProxyWebConfigXml {
     $action.SetAttribute('appendQueryString', 'true')
 
     # --- outbound rules ---
-    if ($Cfg.RewriteEnabled -or $Cfg.RewriteLocation -or $Cfg.HasSetCookie) {
+    if ($Cfg.RewriteEnabled -or $Cfg.RewriteLocation -or $Cfg.HasSetCookie -or $Cfg.HasBasicAuth) {
         $outbound = $rewrite.AppendChild($doc.CreateElement('outboundRules'))
         $null = $outbound.AppendChild($doc.CreateElement('clear'))
 
@@ -342,15 +531,50 @@ function ConvertTo-ProxyWebConfigXml {
             }
         }
 
-        if ($Cfg.RewriteEnabled) {
-            $preConditions = $outbound.AppendChild($doc.CreateElement('preConditions'))
-            $pre = $preConditions.AppendChild($doc.CreateElement('preCondition'))
-            $pre.SetAttribute('name', 'IsRewritableContent')
-            $add = $pre.AppendChild($doc.CreateElement('add'))
-            $add.SetAttribute('input', '{RESPONSE_CONTENT_TYPE}')
-            $escapedTypes = @($Cfg.RewriteContentTypes | ForEach-Object { [regex]::Escape([string]$_) })
-            $add.SetAttribute('pattern', ('^(' + ($escapedTypes -join '|') + ')'))
+        if ($Cfg.HasBasicAuth) {
+            # The 401 from proxy-basic-auth is a CustomResponse - no module adds
+            # WWW-Authenticate to it, so browsers would not show the login
+            # prompt. This outbound rule creates the challenge header on 401s.
+            $rule = $outbound.AppendChild($doc.CreateElement('rule'))
+            $rule.SetAttribute('name', 'proxy-auth-challenge')
+            $rule.SetAttribute('preCondition', 'Is401')
+            $match = $rule.AppendChild($doc.CreateElement('match'))
+            $match.SetAttribute('serverVariable', 'RESPONSE_WWW_Authenticate')
+            $match.SetAttribute('pattern', '.*')
+            $action = $rule.AppendChild($doc.CreateElement('action'))
+            $action.SetAttribute('type', 'Rewrite')
+            $action.SetAttribute('value', ('Basic realm="' + $Cfg.AuthRealm + '"'))
         }
+
+        if ($Cfg.RewriteEnabled -or $Cfg.HasBasicAuth) {
+            $preConditions = $outbound.AppendChild($doc.CreateElement('preConditions'))
+            if ($Cfg.RewriteEnabled) {
+                $pre = $preConditions.AppendChild($doc.CreateElement('preCondition'))
+                $pre.SetAttribute('name', 'IsRewritableContent')
+                $add = $pre.AppendChild($doc.CreateElement('add'))
+                $add.SetAttribute('input', '{RESPONSE_CONTENT_TYPE}')
+                $escapedTypes = @($Cfg.RewriteContentTypes | ForEach-Object { [regex]::Escape([string]$_) })
+                $add.SetAttribute('pattern', ('^(' + ($escapedTypes -join '|') + ')'))
+            }
+            if ($Cfg.HasBasicAuth) {
+                $pre = $preConditions.AppendChild($doc.CreateElement('preCondition'))
+                $pre.SetAttribute('name', 'Is401')
+                $add = $pre.AppendChild($doc.CreateElement('add'))
+                $add.SetAttribute('input', '{RESPONSE_STATUS}')
+                $add.SetAttribute('pattern', '^401')
+            }
+        }
+    }
+
+    # --- rewrite map for per-request scheme (used by X-Forwarded-Proto) ---
+    if ($Cfg.HasHttps -and $Cfg.ForwardHeaders) {
+        $rewriteMaps = $rewrite.AppendChild($doc.CreateElement('rewriteMaps'))
+        $rewriteMap = $rewriteMaps.AppendChild($doc.CreateElement('rewriteMap'))
+        $rewriteMap.SetAttribute('name', 'proxy-proto')
+        $rewriteMap.SetAttribute('defaultValue', 'http')
+        $add = $rewriteMap.AppendChild($doc.CreateElement('add'))
+        $add.SetAttribute('key', 'on')
+        $add.SetAttribute('value', 'https')
     }
 
     # --- request size limit ---
@@ -455,6 +679,7 @@ function Set-ServerLevelConfig {
     $needed = @()
     if ($Cfg.StripAcceptEncoding) { $needed += 'HTTP_ACCEPT_ENCODING' }
     if ($Cfg.ForwardHeaders) { $needed += @('HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_HOST') }
+    if ($Cfg.HasBasicAuth -and -not $Cfg.AuthForward) { $needed += 'HTTP_AUTHORIZATION' }
     if ($needed.Count -eq 0) { return }
 
     $existingNames = @()
@@ -546,6 +771,152 @@ function Set-ServerFarm {
             if ($LASTEXITCODE -ne 0) { Write-Warning "Could not set farm responseBufferLimit (unsupported by this ARR version?): $($out.Trim())" }
             else { Add-Action "farm: responseBufferLimit = $($Cfg.FarmResponseBufferKB) KB" }
         }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# IP allow-list (ipSecurity)
+# ---------------------------------------------------------------------------
+
+function Set-IpSecurity {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param($Cfg)
+
+    Write-Host "`n[3b] IP allow-list (ipSecurity) for site '$($Cfg.SiteName)'" -ForegroundColor Cyan
+
+    # The ipSecurity section is locked at server level by default, so it is
+    # written as a <location> tag in applicationHost.config via appcmd (works
+    # regardless of the lock). Writing it into the site's web.config would
+    # give HTTP 500.19 - same class of problem as the site-level <webSocket>.
+    $sectionArg = '-section:system.webServer/security/ipSecurity'
+    $current = ((& $script:AppCmd list config $Cfg.SiteName $sectionArg) | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "appcmd read ipSecurity failed: $($current.Trim())" }
+
+    $desiredKeys = @($Cfg.AllowIPs | ForEach-Object {
+        if ($_.Mask) { '{0}/{1}' -f $_.Address, $_.Mask } else { $_.Address }
+    })
+
+    $currentAllowUnlisted = 'true'
+    $currentKeys = @()
+    $sectionNode = $null
+    try { $sectionNode = ([xml]('<r>' + $current + '</r>')).SelectSingleNode('//ipSecurity') }
+    catch { Write-Verbose ("ipSecurity parse: " + $_.Exception.Message) }
+    if ($null -ne $sectionNode) {
+        $au = $sectionNode.GetAttribute('allowUnlisted')
+        if ($au) { $currentAllowUnlisted = $au.ToLowerInvariant() }
+        foreach ($node in $sectionNode.SelectNodes('add')) {
+            if ($node.GetAttribute('allowed').ToLowerInvariant() -eq 'false') { continue }
+            $addr = $node.GetAttribute('ipAddress')
+            $mask = $node.GetAttribute('subnetMask')
+            if ($mask -and $mask -ne '255.255.255.255') { $currentKeys += ,('{0}/{1}' -f $addr, $mask) }
+            else { $currentKeys += ,$addr }
+        }
+    }
+
+    $desiredJoined = (@($desiredKeys) | Sort-Object) -join ';'
+    $currentJoined = (@($currentKeys) | Sort-Object) -join ';'
+    if ($currentAllowUnlisted -eq 'false' -and $desiredJoined -eq $currentJoined) {
+        Add-Action ("ipSecurity: already restricted to " + ($desiredKeys -join ', '))
+        return
+    }
+
+    if ($PSCmdlet.ShouldProcess("site $($Cfg.SiteName)", ("restrict to " + ($desiredKeys -join ', ')))) {
+        $out = ((& $script:AppCmd clear config $Cfg.SiteName $sectionArg '/commit:apphost') | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw "appcmd clear ipSecurity failed: $($out.Trim())" }
+        $out = ((& $script:AppCmd set config $Cfg.SiteName $sectionArg '/allowUnlisted:false' '/commit:apphost') | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw "appcmd set allowUnlisted failed: $($out.Trim())" }
+        foreach ($entry in $Cfg.AllowIPs) {
+            if ($entry.Mask) { $itemArg = "/+[ipAddress='{0}',subnetMask='{1}',allowed='true']" -f $entry.Address, $entry.Mask }
+            else { $itemArg = "/+[ipAddress='{0}',allowed='true']" -f $entry.Address }
+            $out = ((& $script:AppCmd set config $Cfg.SiteName $sectionArg $itemArg '/commit:apphost') | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "appcmd add ipSecurity entry '$($entry.Address)' failed: $($out.Trim())" }
+        }
+        Add-Action ("ipSecurity: allowUnlisted=false, allowed: " + ($desiredKeys -join ', '))
+    }
+
+    $hasLoopback = @($Cfg.AllowIPs | Where-Object { $_.Address -in @('127.0.0.1', '::1') }).Count -gt 0
+    if (-not $hasLoopback) {
+        Write-Warning "security.allowIPs does not include 127.0.0.1/::1 - local requests (including Test-Proxy) will get 403."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# https binding + certificate
+# ---------------------------------------------------------------------------
+
+function Resolve-ProxyCertificate {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param($Cfg)
+
+    if ($Cfg.CertThumbprint) {
+        $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $Cfg.CertThumbprint } | Select-Object -First 1
+        if (-not $cert) { throw "Certificate $($Cfg.CertThumbprint) was not found in Cert:\LocalMachine\My" }
+        Add-Action "https: certificate by thumbprint ($($cert.Subject))"
+        return $cert
+    }
+    if ($Cfg.CertSubject) {
+        $cert = Get-ChildItem Cert:\LocalMachine\My |
+            Where-Object { $_.Subject -like ('*' + $Cfg.CertSubject + '*') -and $_.NotAfter -gt (Get-Date) } |
+            Sort-Object NotAfter -Descending | Select-Object -First 1
+        if (-not $cert) { throw "No unexpired certificate matching subject '$($Cfg.CertSubject)' in Cert:\LocalMachine\My" }
+        Add-Action "https: certificate by subject ($($cert.Subject), expires $($cert.NotAfter.ToString('yyyy-MM-dd')))"
+        return $cert
+    }
+    # selfSigned: reuse the one this tool created earlier, else create it.
+    $friendly = 'iis-proxy-kit: ' + $Cfg.SiteName
+    $cert = Get-ChildItem Cert:\LocalMachine\My |
+        Where-Object { $_.FriendlyName -eq $friendly -and $_.NotAfter -gt (Get-Date) } |
+        Sort-Object NotAfter -Descending | Select-Object -First 1
+    if ($cert) {
+        Add-Action "https: reusing self-signed certificate ($($cert.Thumbprint))"
+        return $cert
+    }
+    if ($PSCmdlet.ShouldProcess('Cert:\LocalMachine\My', "create self-signed certificate CN=$($Cfg.CertDnsName)")) {
+        $cert = New-SelfSignedCertificate -DnsName $Cfg.CertDnsName -CertStoreLocation 'Cert:\LocalMachine\My' `
+            -FriendlyName $friendly -NotAfter (Get-Date).AddYears(5)
+        Add-Action "https: self-signed certificate created ($($cert.Thumbprint), CN=$($Cfg.CertDnsName), 5 years)"
+        return $cert
+    }
+    return $null
+}
+
+function Set-HttpsBinding {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param($Cfg)
+
+    Write-Host "`n[3c] https binding *:$($Cfg.HttpsPort)" -ForegroundColor Cyan
+
+    $cert = Resolve-ProxyCertificate -Cfg $Cfg
+    if ($null -eq $cert) { return }   # -WhatIf: certificate would be created first
+
+    $desiredBindingInfo = "*:{0}:{1}" -f $Cfg.HttpsPort, $Cfg.HostName
+    $bindings = @(Get-WebBinding -Name $Cfg.SiteName)
+    $existing = @($bindings | Where-Object { $_.protocol -eq 'https' -and $_.bindingInformation -eq $desiredBindingInfo })
+    if ($existing.Count -eq 0) {
+        if ($PSCmdlet.ShouldProcess("site $($Cfg.SiteName)", "add https binding $desiredBindingInfo")) {
+            $bindParams = @{ Name = $Cfg.SiteName; Protocol = 'https'; Port = $Cfg.HttpsPort }
+            if ($Cfg.HostName) { $bindParams.HostHeader = $Cfg.HostName }
+            New-WebBinding @bindParams
+            Add-Action "https: binding added (https/$desiredBindingInfo)"
+        }
+    } else {
+        Add-Action "https: binding ok (https/$desiredBindingInfo)"
+    }
+
+    # Associate the certificate in HTTP.SYS. 0.0.0.0!port covers all interfaces;
+    # per-hostname SNI bindings are out of scope for now.
+    $sslPath = "IIS:\SslBindings\0.0.0.0!{0}" -f $Cfg.HttpsPort
+    $currentThumb = ''
+    if (Test-Path $sslPath) { $currentThumb = [string](Get-Item $sslPath).Thumbprint }
+    if ($currentThumb -eq $cert.Thumbprint) {
+        Add-Action "https: certificate already bound ($($cert.Thumbprint))"
+    } elseif ($PSCmdlet.ShouldProcess("SSL binding 0.0.0.0:$($Cfg.HttpsPort)", "bind certificate $($cert.Thumbprint)")) {
+        if ($currentThumb) {
+            Remove-Item $sslPath -Confirm:$false
+            Add-Action "https: unbound previous certificate ($currentThumb)"
+        }
+        $null = New-Item $sslPath -Value (Get-Item ("Cert:\LocalMachine\My\" + $cert.Thumbprint))
+        Add-Action "https: certificate bound ($($cert.Thumbprint))"
     }
 }
 
@@ -670,6 +1041,9 @@ function Set-Site {
     }
     $extra = @($bindings | Where-Object { -not ($_.protocol -eq $Cfg.Protocol -and $_.bindingInformation -eq $desiredBindingInfo) })
     foreach ($b in $extra) {
+        if ($Cfg.HasHttps -and $b.protocol -eq 'https' -and $b.bindingInformation -eq ("*:{0}:{1}" -f $Cfg.HttpsPort, $Cfg.HostName)) {
+            continue   # this one is ours - managed by Set-HttpsBinding
+        }
         Write-Warning "Site has an extra binding not managed by the profile: $($b.protocol)/$($b.bindingInformation) (left untouched)"
     }
 }
@@ -735,6 +1109,25 @@ function Test-AppliedConfig {
             "$env:windir\system32\inetsrv\appcmd.exe unlock config /section:system.webServer/httpErrors")
     }
 
+    if (@($Cfg.AllowIPs).Count -gt 0) {
+        try {
+            $ipXml = ((& $script:AppCmd list config $Cfg.SiteName '-section:system.webServer/security/ipSecurity') | Out-String)
+            $entryCount = ([regex]::Matches($ipXml, '<add ')).Count
+            $au = '(default: true)'
+            if ($ipXml -match 'allowUnlisted="([^"]+)"') { $au = $Matches[1] }
+            Write-Host "  ipSecurity: allowUnlisted=$au, allow entries=$entryCount"
+        } catch { Write-Warning "Could not read ipSecurity: $($_.Exception.Message)" }
+    }
+
+    if ($Cfg.HasHttps) {
+        $sslPath = "IIS:\SslBindings\0.0.0.0!{0}" -f $Cfg.HttpsPort
+        if (Test-Path $sslPath) {
+            Write-Host "  ssl binding *:$($Cfg.HttpsPort) -> certificate $((Get-Item $sslPath).Thumbprint)"
+        } else {
+            Write-Warning "SSL binding for port $($Cfg.HttpsPort) not found - https will not answer"
+        }
+    }
+
     $state = 'unknown'
     try { $state = (Get-Website | Where-Object { $_.Name -eq $Cfg.SiteName }).State }
     catch { Write-Verbose ("site state read: " + $_.Exception.Message) }
@@ -772,7 +1165,19 @@ if (-not $isAdmin) {
         if ($cfg.UseFarm) { Write-Host "  2b. Ensure ARR server farm '$($cfg.FarmName)' -> $($cfg.BackendHost):$($cfg.BackendPort) (timeout: $($cfg.FarmTimeoutSeconds)s)" }
         Write-Host "  3. Ensure app pool '$($cfg.AppPoolName)' (no managed code)"
         Write-Host "  4. Ensure site '$($cfg.SiteName)' with binding $($cfg.Protocol)/*:$($cfg.Port):$($cfg.HostName)"
+        if (@($cfg.AllowIPs).Count -gt 0) {
+            $ipList = @($cfg.AllowIPs | ForEach-Object { if ($_.Mask) { '{0}/{1}' -f $_.Address, $_.Mask } else { $_.Address } })
+            Write-Host "  4b. Restrict site to allowed IPs via ipSecurity <location> in applicationHost: $($ipList -join ', ')"
+        }
+        if ($cfg.HasHttps) {
+            $certHow = 'self-signed (created on demand)'
+            if ($cfg.CertThumbprint) { $certHow = "thumbprint $($cfg.CertThumbprint)" }
+            elseif ($cfg.CertSubject) { $certHow = "subject '$($cfg.CertSubject)'" }
+            Write-Host "  4c. Ensure https binding *:$($cfg.HttpsPort) with certificate: $certHow"
+        }
         Write-Host "  5. Write generated web.config to $($cfg.PhysicalPath)"
+        if ($cfg.HasBasicAuth) { Write-Host "     web.config gates all requests with Basic auth (user '$($cfg.AuthUser)')" }
+        if (@($cfg.DenyPaths).Count -gt 0) { Write-Host "     web.config answers 404 for: $($cfg.DenyPaths -join ', ')" }
         Write-Host "`nGenerated web.config:" -ForegroundColor Cyan
         Write-Host $webConfigXml
         return
@@ -800,6 +1205,9 @@ if ($globalModules.Count -gt 0) {
     if ($cfg.WebSocket -and $globalModules -notcontains 'WebSocketModule') {
         throw 'Profile sets webSocket=true, but the IIS WebSocket Protocol feature is not installed. Server: Install-WindowsFeature Web-WebSockets; client Windows: Enable-WindowsOptionalFeature -Online -FeatureName IIS-WebSockets'
     }
+    if (@($cfg.AllowIPs).Count -gt 0 -and $globalModules -notcontains 'IpRestrictionModule') {
+        throw 'Profile sets security.allowIPs, but the IIS "IP and Domain Restrictions" feature is not installed. Server: Install-WindowsFeature Web-IP-Security; client Windows: Enable-WindowsOptionalFeature -Online -FeatureName IIS-IPSecurity -NoRestart'
+    }
 }
 
 if (-not $SkipBackup) {
@@ -814,6 +1222,8 @@ Set-ServerLevelConfig -Cfg $cfg
 if ($cfg.UseFarm) { Set-ServerFarm -Cfg $cfg }
 Set-AppPool -Cfg $cfg
 Set-Site -Cfg $cfg
+if (@($cfg.AllowIPs).Count -gt 0) { Set-IpSecurity -Cfg $cfg }
+if ($cfg.HasHttps) { Set-HttpsBinding -Cfg $cfg }
 Write-SiteWebConfig -Cfg $cfg -Xml $webConfigXml -ForceOverwrite:$Force
 
 if (-not $WhatIfPreference) {

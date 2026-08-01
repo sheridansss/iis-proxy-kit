@@ -14,6 +14,7 @@
 ```
 profiles/demo.json            демо-профиль (локальный IIS -> mock-бэкенд, прямой режим)
 profiles/demo-farm.json       демо режима ARR server farm (per-service таймаут)
+profiles/demo-secure.json     демо «спрятанного» прокси: basic auth + скрытые спеки + IP-allowlist + https
 profiles/*.example.json       примеры: rest-api, passthrough, html-app
 tools/Apply-ProxyConfig.ps1   применяет профиль (создаёт/обновляет сайт, пул, web.config, серверные настройки)
 tools/Test-Proxy.ps1          смоук-тест через прокси (mock поднимает сам)
@@ -79,6 +80,11 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 | `backend.farm` | режим ARR server farm: **per-service** таймаут/буферизация вместо глобальных | сервер -> Server Farms |
 | `backend.farm.name` | имя фермы (пусто = `<siteName>-farm`); используется как host в rewrite-цели | там же |
 | `backend.farm.timeoutSeconds` | таймаут прокси **только для этого сервиса** | ферма -> Proxy -> Time-out |
+| `security.basicAuth` | Basic auth на весь сайт средствами URL Rewrite (**не** Windows-аккаунты): 401 + `WWW-Authenticate` без кредов, `Authorization` срезается перед бэкендом (`forwardAuthorization: true` — пробрасывать) | сайт -> URL Rewrite (правила `proxy-basic-auth`, `proxy-auth-challenge`) |
+| `security.denyPaths` | 404 на `"?параметр"` и `"/префикс"` — скрыть WSDL/OpenAPI-спеки, не трогая сам сервис | сайт -> URL Rewrite (правила `proxy-deny-*`) |
+| `security.allowIPs` | allowlist IPv4/CIDR и одиночных IPv6, остальным 403; требует фичи IP and Domain Restrictions | сайт -> IP Address and Domain Restrictions (пишется `<location>`-тегом, см. раздел про «спрятать») |
+| `https.port` + `https.selfSigned` / `certThumbprint` / `certSubject` | https-биндинг и привязка сертификата в HTTP.SYS | Sites -> Bindings + `IIS:\SslBindings` |
+| `https.redirectHttp` | 307-редирект с http на https (307 — чтобы SOAP POST не превратился в GET) | сайт -> URL Rewrite (правило `proxy-redirect-to-https`) |
 | `limits.maxRequestBodyMB` | лимит тела запроса; в конфиге это `maxAllowedContentLength` в **байтах** (не путать с ASP.NET `maxRequestLength` в **КБ**), дефолт IIS ~30 MB | сайт -> Request Filtering -> Edit Feature Settings |
 | `caching.disableIisCache` | output cache + kernel cache выкл | сайт -> Output Caching |
 | `compression.disableDynamic` (по умолч. `true`) | не сжимать ответы прокси — предсказуемость + совместимость с outbound rules | сайт -> Compression |
@@ -108,6 +114,7 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 | SSE / стриминг | rewrite не трогает `text/event-stream` (precondition не совпадёт); `serverProxy.responseBufferLimitKB: 0` |
 | WebSocket (SignalR и т.п.) | `webSocket: true` + фича IIS WebSocket Protocol |
 | Разные таймауты у сервисов на одном сервере | `backend.farm` — см. `demo-farm.json` |
+| Спрятать сервис/спеки от посторонних | `security.*` + `https` — см. следующий раздел и `demo-secure.json` |
 
 Что за границей (и почему):
 
@@ -119,6 +126,46 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 - **«Умный» рерайтинг HTML/JS** (SPA, инжект скриптов, JS-генерируемые URL) —
   если замена «строка URL -> строка URL» не решает задачу, нужен YARP с
   middleware, а не более хитрый профиль.
+
+## Как спрятать сервис (auth / скрытие спек / allowlist / https)
+
+Задача: наружу торчит рабочий эндпоинт, а WSDL/OpenAPI-спеки, «лишние» пути или
+весь сервис целиком не видны посторонним. Четыре независимых приёма, включаются в
+любых комбинациях; демо всех сразу — `profiles/demo-secure.json` (14 проверок в смоуке).
+
+| Приём | Профиль | Эффект |
+|---|---|---|
+| Скрыть спеки | `security.denyPaths: ["?wsdl", "/swagger"]` | 404 на `?параметр` или `/префикс`; сервис работает, но поверхность API снаружи не видна |
+| Пароль на весь профиль | `security.basicAuth: { "user", "password", "realm" }` | Basic auth: без кредов 401 + `WWW-Authenticate` (браузер покажет форму, SOAP/REST-клиенты шлют `Authorization` сами) |
+| Только известные сети | `security.allowIPs: ["10.0.0.0/8", "127.0.0.1", "::1"]` | 403 всем, кроме перечисленных; сильнее пароля против сканеров, но нужны статичные IP клиентов |
+| Шифрование | `https: { "port": 443, "certThumbprint": "..." , "redirectHttp": true }` | https-биндинг с сертификатом; 307-редирект с http |
+
+Что важно знать:
+
+- **Встроенный IIS Basic Authentication — это не то.** Он проверяет креды только по
+  Windows/AD-аккаунтам. Здесь Basic auth реализован правилами URL Rewrite: заголовок
+  `Authorization` сверяется со значением из профиля, Windows-аккаунты не нужны.
+- **Basic без TLS = пароль открытым текстом** (base64 — кодировка, не шифрование).
+  Для доступа из недоверенных сетей включайте `https` (+ `redirectHttp`).
+- **Пароль лежит в профиле как есть.** Профили и так не попадают в публичные репо
+  (см. `.gitignore`) — держите их в приватной инфраструктуре.
+- Креды прокси **не пересылаются бэкенду**: `HTTP_AUTHORIZATION` обнуляется перед
+  форвардом. Если бэкенд ждёт тот же заголовок — `forwardAuthorization: true`.
+- **allowIPs и dual-stack**: локальные клиенты приходят и как `127.0.0.1`, и как
+  `::1` — перечисляйте оба, иначе можно запереть самого себя (403 на localhost).
+  Не забудьте и адреса, с которых будете администрировать/мониторить.
+- **ipSecurity не пишется в web.config**: секция залочена на уровне сервера, скрипт
+  кладёт её `<location>`-тегом в applicationHost.config через appcmd (в web.config
+  было бы 500.19). `Remove-ProxyConfig.ps1` этот location вычищает.
+- **`selfSigned`** — для демо и внутренних стендов: сертификат создаётся в
+  `Cert:\LocalMachine\My` (FriendlyName `iis-proxy-kit: <site>`), переиспользуется
+  при повторных apply и остаётся в хранилище после удаления сайта. Для продакшена —
+  `certThumbprint` или `certSubject` на нормальный сертификат.
+- Всё это — защита **на прокси**. Бэкенд должен быть закрыт файрволом от прямого
+  доступа, иначе спрятанное обходится одним хопом.
+- Паттерн «две витрины»: два профиля на один бэкенд — публичный порт с
+  `denyPaths`/`basicAuth` и внутренний (доступный только из своей сети) без
+  ограничений, где спеки видны.
 
 ## Грабли, закрытые по умолчанию
 
@@ -138,8 +185,9 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 - Секция `serverProxy` — это `system.webServer/proxy`, она **общая для всех прокси
   на сервере** (так устроен ARR). Если сервисам нужны разные таймауты/буферизация —
   используйте режим `backend.farm` (per-service настройки через ARR Server Farm).
-- `https`-биндинг создаётся без сертификата — сертификат привязывается отдельно
-  (IIS Manager -> Bindings или `IIS:\SslBindings`).
+- Для https используйте секцию `https` — она сама привязывает сертификат. Легаси-путь
+  `binding.protocol: "https"` создаёт биндинг **без** сертификата. Привязка серта —
+  `0.0.0.0!port`: один сертификат на порт, SNI/несколько сертов пока вне рамок.
 - Подмена URL — точное совпадение строки `from` (регэкспы экранируются). Если
   бэкенд отдаёт себя то с портом, то без — добавьте два элемента в `map`.
 - `setCookieDomain` переписывает значение переменной `RESPONSE_Set_Cookie`; при
@@ -167,7 +215,10 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 - **integration** — на чистом `windows-latest` ставится настоящий IIS +
   URL Rewrite + ARR, профиль применяется трижды (`-WhatIf`, боевой прогон,
   повторный прогон с проверкой идемпотентности), затем полный смоук-тест через
-  живой прокси. Сгенерированный web.config выкладывается артефактом сборки.
+  живой прокси. Следом так же применяются и тестируются `demo-farm.json`
+  (per-service таймаут) и `demo-secure.json` (basic auth, denyPaths, allowlist,
+  https с self-signed сертификатом). Сгенерированные web.config выкладываются
+  артефактом сборки.
 - **release** — на тег `v*`: zip из `tools/`, `mock/`, `profiles/`, README
   и GitHub Release с автогенерированными заметками.
 

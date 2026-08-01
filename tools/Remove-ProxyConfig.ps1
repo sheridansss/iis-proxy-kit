@@ -48,6 +48,20 @@ if (-not $physicalPath) {
 }
 
 Import-Module WebAdministration -ErrorAction Stop
+$appcmd = Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
+
+# The ipSecurity allow-list lives in a <location> tag in applicationHost.config
+# (see Apply-ProxyConfig.ps1). Clear it BEFORE deleting the site - appcmd
+# addresses the location by site name.
+$securityCfg = Get-ConfValue $prof 'security' $null
+$allowIPs = @(Get-ConfValue $securityCfg 'allowIPs' @())
+if ($allowIPs.Count -gt 0) {
+    if ($PSCmdlet.ShouldProcess("site $siteName", 'clear ipSecurity <location>')) {
+        $out = ((& $appcmd clear config $siteName '-section:system.webServer/security/ipSecurity' '/commit:apphost') | Out-String)
+        if ($LASTEXITCODE -ne 0) { Write-Warning "appcmd clear ipSecurity: $($out.Trim())" }
+        else { Write-Host "ipSecurity <location> for '$siteName' cleared." }
+    }
+}
 
 $site = Get-Website | Where-Object { $_.Name -eq $siteName }
 if ($site) {
@@ -77,7 +91,6 @@ if ($null -ne $farm) {
     $farmName = [string](Get-ConfValue $farm 'name' '')
     if (-not $farmName) { $farmName = (($siteName -replace '[^A-Za-z0-9-]', '-') + '-farm') }
     # webFarms are managed via appcmd (see Apply-ProxyConfig.ps1 for why).
-    $appcmd = Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
     $farmsXml = ((& $appcmd list config '-section:webFarms') | Out-String)
     if ($farmsXml -match ('<webFarm name="{0}"' -f [regex]::Escape($farmName))) {
         if ($PSCmdlet.ShouldProcess("webFarm $farmName", 'remove')) {
@@ -87,6 +100,20 @@ if ($null -ne $farm) {
         }
     } else {
         Write-Host "Server farm '$farmName' does not exist."
+    }
+}
+
+$httpsCfg = Get-ConfValue $prof 'https' $null
+if ($null -ne $httpsCfg) {
+    $httpsPort = [int](Get-ConfValue $httpsCfg 'port' 443)
+    $sslPath = "IIS:\SslBindings\0.0.0.0!$httpsPort"
+    if (Test-Path $sslPath) {
+        if ($PSCmdlet.ShouldProcess("SSL binding 0.0.0.0:$httpsPort", 'remove')) {
+            Remove-Item $sslPath -Confirm:$false
+            Write-Host "SSL binding for port $httpsPort removed. Certificates are kept in Cert:\LocalMachine\My (self-signed ones have FriendlyName 'iis-proxy-kit: $siteName')."
+        }
+    } else {
+        Write-Host "SSL binding for port $httpsPort does not exist."
     }
 }
 

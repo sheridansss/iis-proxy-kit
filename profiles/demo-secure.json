@@ -1,0 +1,63 @@
+{
+  "_comment": "Демо «спрятанного» прокси: Basic auth на весь профиль, скрытые спеки (404), IP-allowlist, https с self-signed сертификатом и редиректом http->https. Креды демонстрационные - в реальных профилях свои, и сами профили держим в приватных репо.",
+
+  "siteName": "demo-soap-proxy-secure",
+  "appPoolName": "",
+  "physicalPath": "",
+  "webSocket": false,
+
+  "binding": {
+    "protocol": "http",
+    "port": 8082,
+    "hostName": ""
+  },
+
+  "https": {
+    "port": 8443,
+    "selfSigned": true,
+    "dnsName": "localhost",
+    "redirectHttp": true
+  },
+
+  "backend": {
+    "url": "http://localhost:9090/soap",
+    "stripAcceptEncoding": true,
+    "forwardHeaders": true
+  },
+
+  "security": {
+    "basicAuth": {
+      "user": "demo",
+      "password": "demo123",
+      "realm": "demo-proxy"
+    },
+    "denyPaths": [ "?singleWsdl", "/swagger" ],
+    "allowIPs": [ "127.0.0.1", "::1" ]
+  },
+
+  "responseRewrite": {
+    "enabled": true,
+    "contentTypes": [ "text/xml", "application/xml", "application/soap+xml" ],
+    "map": [
+      { "from": "http://localhost:9090/soap", "to": "https://localhost:8443" }
+    ],
+    "rewriteLocationHeader": true
+  },
+
+  "limits": {
+    "maxRequestBodyMB": 200
+  },
+
+  "caching": {
+    "disableIisCache": true
+  },
+
+  "compression": {
+    "disableDynamic": true,
+    "disableStatic": false
+  },
+
+  "appPool": {
+    "idleTimeoutMinutes": 0
+  }
+}
