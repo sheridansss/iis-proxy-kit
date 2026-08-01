@@ -71,6 +71,25 @@ if (Test-Path ("IIS:\AppPools\" + $appPoolName)) {
     Write-Host "App pool '$appPoolName' does not exist."
 }
 
+$backendCfg = Get-ConfValue $prof 'backend' $null
+$farm = Get-ConfValue $backendCfg 'farm' $null
+if ($null -ne $farm) {
+    $farmName = [string](Get-ConfValue $farm 'name' '')
+    if (-not $farmName) { $farmName = (($siteName -replace '[^A-Za-z0-9-]', '-') + '-farm') }
+    # webFarms are managed via appcmd (see Apply-ProxyConfig.ps1 for why).
+    $appcmd = Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
+    $farmsXml = ((& $appcmd list config '-section:webFarms') | Out-String)
+    if ($farmsXml -match ('<webFarm name="{0}"' -f [regex]::Escape($farmName))) {
+        if ($PSCmdlet.ShouldProcess("webFarm $farmName", 'remove')) {
+            $out = (& $appcmd set config '-section:webFarms' ("/-[name='{0}']" -f $farmName) '/commit:apphost') | Out-String
+            if ($LASTEXITCODE -ne 0) { Write-Warning "appcmd remove farm: $($out.Trim())" }
+            else { Write-Host "Server farm '$farmName' removed." }
+        }
+    } else {
+        Write-Host "Server farm '$farmName' does not exist."
+    }
+}
+
 if ($DeleteFiles -and (Test-Path -LiteralPath $physicalPath)) {
     if ($PSCmdlet.ShouldProcess($physicalPath, 'delete directory')) {
         Remove-Item -LiteralPath $physicalPath -Recurse -Force -Confirm:$false

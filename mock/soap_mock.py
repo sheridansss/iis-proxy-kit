@@ -145,6 +145,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, body)
         elif path == "/soap/redirect":
             self._send(302, b"", extra={"Location": "%s/soap?wsdl" % self.base})
+        elif path == "/soap/cookie":
+            host = urlparse(self.base).hostname or "localhost"
+            self._send(200, "<cookie xmlns=\"urn:mock-soap\">"
+                            "<issued>true</issued></cookie>",
+                       extra={"Set-Cookie":
+                              "mocksession=abc123; Domain=%s; Path=/; HttpOnly"
+                              % host})
         elif path == "/soap/headers":
             items = "".join(
                 "  <header name=\"%s\">%s</header>\n"

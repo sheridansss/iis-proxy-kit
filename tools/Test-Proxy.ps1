@@ -71,6 +71,18 @@ if ($map.Count -eq 0) { throw 'Profile has no responseRewrite.map - nothing to v
 $mapFrom = [string](Get-ConfValue $map[0] 'from' '')
 $mapTo = [string](Get-ConfValue $map[0] 'to' '')
 
+$setCookie = Get-ConfValue $rewriteCfg 'setCookieDomain' $null
+$cookieFrom = ''
+$cookieTo = ''
+if ($null -ne $setCookie) {
+    $cookieFrom = [string](Get-ConfValue $setCookie 'from' '')
+    $cookieTo = [string](Get-ConfValue $setCookie 'to' '')
+}
+
+$farm = Get-ConfValue $backend 'farm' $null
+$farmTimeout = $null
+if ($null -ne $farm) { $farmTimeout = Get-ConfValue $farm 'timeoutSeconds' $null }
+
 Write-Host ''
 Write-Host ("Proxy   : {0}" -f $proxyBase)
 Write-Host ("Backend : {0}  (mock advertises {1})" -f $backendUrl, $advertise)
@@ -221,6 +233,37 @@ try {
             Assert-That ($r.Content -imatch 'X-Forwarded-Proto') 'X-Forwarded-Proto not seen by backend'
         }
         'forwarded headers present'
+    }
+
+    if ($cookieFrom) {
+        Invoke-Check 'Set-Cookie: Domain attribute rewritten/stripped' {
+            $r = Invoke-WebRequest -Uri "$proxyBase/cookie" -UseBasicParsing -TimeoutSec 30
+            $setCookieHeader = "$($r.Headers['Set-Cookie'])"
+            Assert-That ($setCookieHeader -match 'mocksession=') "no Set-Cookie in response (got: '$setCookieHeader')"
+            Assert-That ($setCookieHeader -inotmatch ('domain=' + [regex]::Escape($cookieFrom))) "backend cookie domain '$cookieFrom' leaked through: $setCookieHeader"
+            if ($cookieTo) {
+                Assert-That ($setCookieHeader -imatch ('domain=' + [regex]::Escape($cookieTo))) "expected Domain=$cookieTo in: $setCookieHeader"
+            }
+            "Set-Cookie: $setCookieHeader"
+        }
+    }
+
+    if ($null -ne $farmTimeout) {
+        Invoke-Check "farm timeout enforced (request longer than $farmTimeout s gets 5xx)" {
+            $seconds = [int]$farmTimeout + 4
+            $status = 0
+            try {
+                $r = Invoke-WebRequest -Uri "$proxyBase/slow?seconds=$seconds" -UseBasicParsing -TimeoutSec ($seconds + 120)
+                $status = [int]$r.StatusCode
+            } catch {
+                $resp = $null
+                if ($_.Exception -is [System.Net.WebException]) { $resp = $_.Exception.Response }
+                if ($null -eq $resp) { throw }
+                $status = [int]$resp.StatusCode
+            }
+            Assert-That ($status -ge 500) "expected 5xx once the farm timeout fires, got HTTP $status"
+            "proxy cut the request with HTTP $status as expected"
+        }
     }
 }
 finally {

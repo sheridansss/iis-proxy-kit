@@ -4,6 +4,7 @@
   "siteName": "demo-soap-proxy",
   "appPoolName": "",
   "physicalPath": "",
+  "webSocket": true,
 
   "binding": {
     "protocol": "http",
@@ -23,7 +24,8 @@
     "map": [
       { "from": "http://localhost:9090/soap", "to": "http://localhost:8080" }
     ],
-    "rewriteLocationHeader": true
+    "rewriteLocationHeader": true,
+    "setCookieDomain": { "from": "localhost", "to": "" }
   },
 
   "limits": {

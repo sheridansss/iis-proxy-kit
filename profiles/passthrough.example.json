@@ -1,0 +1,20 @@
+{
+  "_comment": "Пример: generic passthrough - внутренний API/вебхуки/файлообмен без подмены тела. От прокси нужны только маршрутизация, таймауты и лимиты. stripAcceptEncoding можно выключить: без outbound-правил сжатие от бэкенда не мешает.",
+
+  "siteName": "webhooks-proxy",
+  "binding": { "protocol": "http", "port": 8091, "hostName": "" },
+
+  "backend": {
+    "url": "http://hooks.internal:7000",
+    "stripAcceptEncoding": false,
+    "forwardHeaders": true
+  },
+
+  "responseRewrite": {
+    "enabled": false,
+    "rewriteLocationHeader": false
+  },
+
+  "limits": { "maxRequestBodyMB": 500 },
+  "appPool": { "idleTimeoutMinutes": 0 }
+}

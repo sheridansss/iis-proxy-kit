@@ -55,7 +55,7 @@ jobs:
 
       - name: Install IIS
         run: |
-          Install-WindowsFeature -Name Web-Server -IncludeManagementTools | Out-String | Write-Host
+          Install-WindowsFeature -Name Web-Server, Web-WebSockets -IncludeManagementTools | Out-String | Write-Host
           Import-Module WebAdministration
           "IIS ready: $((Get-ItemProperty HKLM:\SOFTWARE\Microsoft\InetStp).SetupString)"
 
@@ -91,6 +91,12 @@ jobs:
 
       - name: Smoke test through live proxy
         run: .\tools\Test-Proxy.ps1 -ProfilePath profiles\demo.json
+
+      - name: Apply farm profile (per-service timeout via ARR server farm)
+        run: .\tools\Apply-ProxyConfig.ps1 -ProfilePath profiles\demo-farm.json
+
+      - name: Smoke test farm profile
+        run: .\tools\Test-Proxy.ps1 -ProfilePath profiles\demo-farm.json
 
       - name: Upload generated web.config
         if: always()

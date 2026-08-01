@@ -12,7 +12,9 @@
 ## Состав
 
 ```
-profiles/demo.json            демо-профиль (локальный IIS -> mock-бэкенд)
+profiles/demo.json            демо-профиль (локальный IIS -> mock-бэкенд, прямой режим)
+profiles/demo-farm.json       демо режима ARR server farm (per-service таймаут)
+profiles/*.example.json       примеры: rest-api, passthrough, html-app
 tools/Apply-ProxyConfig.ps1   применяет профиль (создаёт/обновляет сайт, пул, web.config, серверные настройки)
 tools/Test-Proxy.ps1          смоук-тест через прокси (mock поднимает сам)
 tools/Remove-ProxyConfig.ps1  удаляет сайт/пул (серверные настройки не трогает)
@@ -72,6 +74,11 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 | `responseRewrite.map[]` | подмена URL **в теле** ответа (WSDL `soap:address`, ссылки в XML), `from` -> `to`; в `to` можно `{HTTP_HOST}` | сайт -> URL Rewrite -> Outbound Rules |
 | `responseRewrite.contentTypes` | precondition: какие Content-Type переписывать | Outbound Rules -> Preconditions |
 | `responseRewrite.rewriteLocationHeader` | подмена URL **в заголовке** `Location` (редиректы) — это отдельный механизм | Outbound Rules (match server variable `RESPONSE_Location`) |
+| `responseRewrite.setCookieDomain` | подмена/удаление атрибута `Domain` в `Set-Cookie` (`to: ""` = убрать атрибут, кука привяжется к публичному хосту) | Outbound Rules (match `RESPONSE_Set_Cookie`) |
+| `webSocket` | проверяет, что фича IIS WebSocket Protocol установлена (иначе понятная ошибка); сам трафик ARR проксирует без доп. конфига. В site-web.config секция `webSocket` не пишется — она обычно залочена (дало бы 500.19) | сервер -> фича Web-WebSockets / IIS-WebSockets |
+| `backend.farm` | режим ARR server farm: **per-service** таймаут/буферизация вместо глобальных | сервер -> Server Farms |
+| `backend.farm.name` | имя фермы (пусто = `<siteName>-farm`); используется как host в rewrite-цели | там же |
+| `backend.farm.timeoutSeconds` | таймаут прокси **только для этого сервиса** | ферма -> Proxy -> Time-out |
 | `limits.maxRequestBodyMB` | лимит тела запроса; в конфиге это `maxAllowedContentLength` в **байтах** (не путать с ASP.NET `maxRequestLength` в **КБ**), дефолт IIS ~30 MB | сайт -> Request Filtering -> Edit Feature Settings |
 | `caching.disableIisCache` | output cache + kernel cache выкл | сайт -> Output Caching |
 | `compression.disableDynamic` (по умолч. `true`) | не сжимать ответы прокси — предсказуемость + совместимость с outbound rules | сайт -> Compression |
@@ -84,6 +91,34 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
 Всегда добавляется в web.config: `<httpErrors existingResponse="PassThrough" />` —
 иначе IIS подменяет тело ответов с HTTP 500 своей страницей ошибки, а SOAP fault
 приходит именно как 500 с XML-телом, которое клиент должен получить нетронутым.
+
+## Границы применимости
+
+Формула: **любой HTTP/1.1-сервис, которому от прокси нужны маршрутизация, защита
+(таймауты/лимиты) и замена абсолютных URL как строк в текстовых ответах**.
+
+Что укладывается:
+
+| Сервис | Как настроить |
+|---|---|
+| SOAP/XML (родной случай) | `profiles/demo.json` |
+| REST/JSON API | `contentTypes` c `application/json` — см. `rest-api.example.json`; ловушка: экранированные слэши (`http:\/\/host`) плоская замена не увидит |
+| Generic passthrough (вебхуки, файлообмен, внутренние API) | `responseRewrite.enabled: false` — см. `passthrough.example.json` |
+| Легаси HTML-приложения | `text/html` в `contentTypes` + `setCookieDomain` — см. `html-app.example.json`; сложные SPA — уже за границей |
+| SSE / стриминг | rewrite не трогает `text/event-stream` (precondition не совпадёт); `serverProxy.responseBufferLimitKB: 0` |
+| WebSocket (SignalR и т.п.) | `webSocket: true` + фича IIS WebSocket Protocol |
+| Разные таймауты у сервисов на одном сервере | `backend.farm` — см. `demo-farm.json` |
+
+Что за границей (и почему):
+
+- **gRPC** — ARR ходит к бэкенду по HTTP/1.1, а gRPC требует HTTP/2 с trailers
+  до конца цепочки. Берите YARP. (gRPC-Web проходит как обычный HTTP.)
+- **Не-HTTP протоколы** (raw TCP, СУБД, MQTT вне WebSocket) — ARR это HTTP-прокси.
+- **Активная трансформация аутентификации** (обмен токенов, Kerberos-делегация) —
+  это код, не конфиг.
+- **«Умный» рерайтинг HTML/JS** (SPA, инжект скриптов, JS-генерируемые URL) —
+  если замена «строка URL -> строка URL» не решает задачу, нужен YARP с
+  middleware, а не более хитрый профиль.
 
 ## Грабли, закрытые по умолчанию
 
@@ -98,15 +133,20 @@ powershell -NoProfile -File tools\Remove-ProxyConfig.ps1 -ProfilePath profiles\d
   по умолчанию.
 - **Пул засыпает** после простоя: `idleTimeoutMinutes: 0`.
 
-## Ограничения (v1)
+## Ограничения
 
 - Секция `serverProxy` — это `system.webServer/proxy`, она **общая для всех прокси
-  на сервере** (так устроен ARR). Разные таймауты/буферизация на сервис — через
-  ARR Server Farms; в v1 не реализовано.
+  на сервере** (так устроен ARR). Если сервисам нужны разные таймауты/буферизация —
+  используйте режим `backend.farm` (per-service настройки через ARR Server Farm).
 - `https`-биндинг создаётся без сертификата — сертификат привязывается отдельно
   (IIS Manager -> Bindings или `IIS:\SslBindings`).
 - Подмена URL — точное совпадение строки `from` (регэкспы экранируются). Если
   бэкенд отдаёт себя то с портом, то без — добавьте два элемента в `map`.
+- `setCookieDomain` переписывает значение переменной `RESPONSE_Set_Cookie`; при
+  **нескольких** `Set-Cookie` в одном ответе поведение URL Rewrite ограничено —
+  проверяйте на своём приложении.
+- `webSocket: true` — только проверка наличия фичи (этого достаточно для
+  проксирования WS через ARR); живого WS-теста в смоуке нет.
 
 ## Гарантии Apply-ProxyConfig
 

@@ -1,0 +1,40 @@
+{
+  "_comment": "Демо режима ARR server farm: per-service таймаут (у прямого режима таймаут ARR глобальный). Прокси localhost:8081 -> mock localhost:9090 через ферму demo-soap-farm.",
+
+  "siteName": "demo-soap-proxy-farm",
+  "appPoolName": "",
+  "physicalPath": "",
+
+  "binding": {
+    "protocol": "http",
+    "port": 8081,
+    "hostName": ""
+  },
+
+  "backend": {
+    "url": "http://localhost:9090/soap",
+    "farm": {
+      "name": "demo-soap-farm",
+      "timeoutSeconds": 20
+    },
+    "stripAcceptEncoding": true,
+    "forwardHeaders": true
+  },
+
+  "responseRewrite": {
+    "enabled": true,
+    "contentTypes": [ "text/xml", "application/xml", "application/soap+xml" ],
+    "map": [
+      { "from": "http://localhost:9090/soap", "to": "http://localhost:8081" }
+    ],
+    "rewriteLocationHeader": true
+  },
+
+  "limits": {
+    "maxRequestBodyMB": 200
+  },
+
+  "appPool": {
+    "idleTimeoutMinutes": 0
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "_comment": "Пример: REST/JSON API. Подмена абсолютных URL в JSON-ответах (HATEOAS-ссылки, пагинация, OpenAPI). Если бэкенд экранирует слэши в JSON (http:\\/\\/host), добавьте в map вторую пару с экранированным вариантом.",
+
+  "siteName": "orders-api-proxy",
+  "binding": { "protocol": "http", "port": 8090, "hostName": "" },
+
+  "backend": {
+    "url": "http://orders.internal:5000/api",
+    "stripAcceptEncoding": true,
+    "forwardHeaders": true
+  },
+
+  "responseRewrite": {
+    "enabled": true,
+    "contentTypes": [ "application/json", "application/hal+json", "application/problem+json" ],
+    "map": [
+      { "from": "http://orders.internal:5000/api", "to": "https://api.example.com" }
+    ],
+    "rewriteLocationHeader": true
+  },
+
+  "limits": { "maxRequestBodyMB": 50 },
+  "appPool": { "idleTimeoutMinutes": 0 }
+}

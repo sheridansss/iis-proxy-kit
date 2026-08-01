@@ -1,0 +1,26 @@
+{
+  "_comment": "Пример: легаси HTML-приложение с сессионными куками. Подмена URL в HTML/CSS/JS + куки: Domain бэкенда убирается (to: '' - кука привяжется к публичному хосту) или заменяется на публичный домен. Для SignalR/WebSocket - webSocket: true (нужна фича IIS WebSocket Protocol).",
+
+  "siteName": "legacy-app-proxy",
+  "binding": { "protocol": "http", "port": 8092, "hostName": "" },
+  "webSocket": false,
+
+  "backend": {
+    "url": "http://legacy.internal:8000",
+    "stripAcceptEncoding": true,
+    "forwardHeaders": true
+  },
+
+  "responseRewrite": {
+    "enabled": true,
+    "contentTypes": [ "text/html", "text/css", "application/javascript" ],
+    "map": [
+      { "from": "http://legacy.internal:8000", "to": "https://app.example.com" }
+    ],
+    "rewriteLocationHeader": true,
+    "setCookieDomain": { "from": "legacy.internal", "to": "" }
+  },
+
+  "limits": { "maxRequestBodyMB": 100 },
+  "appPool": { "idleTimeoutMinutes": 0 }
+}
